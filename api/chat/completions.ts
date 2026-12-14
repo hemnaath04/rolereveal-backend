@@ -7,7 +7,8 @@
 // extension's existing "custom" provider works unchanged — just point its base
 // URL at `https://<this-deployment>/api`.
 //
-// Model routing: Groq FIRST — a genuinely non-reasoning, fast provider (500+
+// Model routing: Claude Haiku 5.5 first, then OpenAI gpt-6-luna, then Groq,
+// then OpenRouter (each leg below). Groq is a genuinely non-reasoning, fast provider (500+
 // tok/s on Llama 3.1 8B, 250+ tok/s on Llama 3.3 70B; generous free tier).
 // Falls back to OpenRouter's free model catalog on any Groq failure (missing
 // key, error, rate limit, timeout, empty/truncated response), with reasoning
@@ -29,6 +30,8 @@
 // response within 25 seconds or Vercel kills the invocation, and a
 // primary-then-fallback call can occasionally take longer than that. Node.js
 // Functions only have the maxDuration budget below, no first-byte deadline.
+import Anthropic from '@anthropic-ai/sdk';
+
 export const config = { maxDuration: 30 };
 
 // Vercel provides process.env at runtime; declare it so we don't need @types/node.
@@ -181,13 +184,96 @@ function isUsable(leg: LegResult | null): boolean {
   }
 }
 
+// Claude leg. The extension speaks the OpenAI chat format, so this turns its
+// messages into a Claude request and the reply back into an OpenAI-shaped
+// completion. System messages go to the top-level system prompt. Haiku 5.5
+// rejects a non-default temperature, so none is sent; thinking is off and
+// effort low so a score comes back quickly.
+function toClaudeMessages(messages: any[]): { system: string; turns: Anthropic.MessageParam[] } {
+  const text = (c: unknown): string =>
+    typeof c === 'string'
+      ? c
+      : Array.isArray(c)
+        ? c.map((p: any) => (typeof p === 'string' ? p : p?.type === 'text' ? String(p.text ?? '') : '')).join('')
+        : '';
+  const system: string[] = [];
+  const turns: Anthropic.MessageParam[] = [];
+  for (const m of messages) {
+    const content = text(m?.content);
+    if (m?.role === 'system' || m?.role === 'developer') system.push(content);
+    else if (m?.role === 'user' || m?.role === 'assistant') turns.push({ role: m.role, content });
+  }
+  return { system: system.join('\n\n'), turns };
+}
+
+async function callClaude(
+  key: string,
+  messages: any[],
+  maxTokens: number,
+  wantJson: boolean,
+  timeoutMs: number,
+): Promise<LegResult | null> {
+  const { system, turns } = toClaudeMessages(messages);
+  if (turns.length === 0 || turns[0].role !== 'user') return null;
+  const model = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
+  const client = new Anthropic({ apiKey: key, timeout: timeoutMs, maxRetries: 0 });
+  try {
+    const msg = await client.messages.create({
+      model,
+      max_tokens: maxTokens,
+      ...(system || wantJson
+        ? { system: [system, wantJson ? 'Reply with a single JSON object and nothing else.' : ''].filter(Boolean).join('\n\n') }
+        : {}),
+      messages: turns,
+      thinking: { type: 'disabled' },
+      output_config: { effort: 'low' },
+    });
+    if (msg.stop_reason === 'refusal') {
+      console.error(`[anthropic] refusal category=${msg.stop_details?.category ?? 'none'}`);
+      return { status: 502, text: JSON.stringify({ error: 'refusal' }) };
+    }
+    const content = msg.content
+      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+    const completion = {
+      id: msg.id,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: msg.model,
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content },
+          finish_reason: msg.stop_reason === 'max_tokens' ? 'length' : 'stop',
+        },
+      ],
+      usage: {
+        prompt_tokens: msg.usage.input_tokens,
+        completion_tokens: msg.usage.output_tokens,
+        total_tokens: msg.usage.input_tokens + msg.usage.output_tokens,
+      },
+    };
+    return { status: 200, text: JSON.stringify(completion) };
+  } catch (e) {
+    if (e instanceof Anthropic.APIError) {
+      console.error(`[anthropic] status=${e.status ?? 'none'} ${String(e.message).slice(0, 300)}`);
+      return { status: e.status ?? 502, text: JSON.stringify({ error: 'anthropic_error' }) };
+    }
+    console.error(`[anthropic unreachable] ${String((e as any)?.message || e)}`);
+    return null;
+  }
+}
+
 async function handler(req: Request): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (req.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
 
+  const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
+  const OPENAI_KEY = process.env.OPENAI_API_KEY;
   const GROQ_KEY = process.env.GROQ_API_KEY;
   const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY;
-  if (!GROQ_KEY && !OPENROUTER_KEY) return json({ error: 'server_not_configured' }, 500);
+  if (!ANTHROPIC_KEY && !OPENAI_KEY && !GROQ_KEY && !OPENROUTER_KEY) return json({ error: 'server_not_configured' }, 500);
 
   // Optional revocable app token. If APP_TOKEN is set, the extension must send a
   // matching Authorization: Bearer <token> (or x-app-token). It's still public
@@ -238,10 +324,45 @@ async function handler(req: Request): Promise<Response> {
   let leg: LegResult | null = null;
   let usedProvider = 'none';
 
-  // 1) Groq: fast, non-reasoning models. Short timeout — at 250-500+ tok/s a
+  // 0) Claude Haiku 5.5 ($0.10 in / $0.50 out per 1M tokens for prompts up
+  // to 100k, checked 2026-12-14 on platform.claude.com/docs/en/about-claude/pricing).
+  if (ANTHROPIC_KEY) {
+    leg = await callClaude(
+      ANTHROPIC_KEY,
+      messages,
+      sharedBody.max_tokens as number,
+      (body.response_format?.type ?? '') !== '' && body.response_format?.type !== 'text',
+      Number(process.env.ANTHROPIC_TIMEOUT_MS || '20000'),
+    );
+    if (leg) console.error(`[anthropic] status=${leg.status} usable=${isUsable(leg)}`);
+    if (isUsable(leg)) usedProvider = 'anthropic';
+  }
+
+  // 1) OpenAI, cheapest model (gpt-6-luna: $0.10 in / $0.50 out per 1M tokens,
+  // checked 2026-11-15). GPT-6 models are reasoning models on Chat Completions:
+  // they take max_completion_tokens instead of max_tokens, and accept
+  // temperature only with reasoning_effort "none", which also keeps them fast.
+  if (usedProvider === 'none' && OPENAI_KEY) {
+    const { max_tokens, ...rest } = sharedBody;
+    leg = await callLeg(
+      'https://api.openai.com/v1/chat/completions',
+      OPENAI_KEY,
+      {
+        ...rest,
+        model: process.env.OPENAI_MODEL || 'gpt-6-luna',
+        reasoning_effort: 'none',
+        max_completion_tokens: max_tokens,
+      },
+      Number(process.env.OPENAI_TIMEOUT_MS || '20000'),
+    );
+    if (leg) console.error(`[openai] status=${leg.status} usable=${isUsable(leg)} body=${leg.text.slice(0, 300)}`);
+    if (isUsable(leg)) usedProvider = 'openai';
+  }
+
+  // 2) Groq: fast, non-reasoning models. Short timeout — at 250-500+ tok/s a
   // real answer lands in low single-digit seconds, so anything slower than
   // this is worth failing over rather than waiting on.
-  if (GROQ_KEY) {
+  if (usedProvider === 'none' && GROQ_KEY) {
     // Groq's classic Llama chat models (llama-3.1-8b-instant,
     // llama-3.3-70b-versatile) were retired from this account's catalog —
     // verified live against GET /openai/v1/models on 2026-08-22. Of what's
@@ -262,7 +383,7 @@ async function handler(req: Request): Promise<Response> {
     if (isUsable(leg)) usedProvider = 'groq';
   }
 
-  // 2) OpenRouter free catalog, reasoning explicitly disabled, as fallback.
+  // 3) OpenRouter free catalog, reasoning explicitly disabled, as fallback.
   if (usedProvider === 'none' && OPENROUTER_KEY) {
     const orModel = process.env.OPENROUTER_MODEL || 'nvidia/nemotron-3.5-lightning:free';
     leg = await callLeg(

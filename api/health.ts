@@ -7,7 +7,7 @@ export default function handler(): Response {
   const body = {
     ok: true,
     service: 'rolereveal-backend',
-    upstream_configured: !!(process.env.UPSTREAM_BASE_URL && process.env.UPSTREAM_API_KEY),
+    upstream_configured: !!(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY || process.env.OPENROUTER_API_KEY),
     ratelimit_configured: !!(
       process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN
     ),
